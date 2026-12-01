@@ -64,6 +64,9 @@ _G.BF_Aimbot_GunKeys = _G.BF_Aimbot_GunKeys or DeepCopy(DefaultSkillSettings.Gun
 local Defaults = {
     Enabled = true,
     SelectedPlayer = "",
+    SelectedPlayers = {}, -- 多选指定玩家名列表；空 = 全员
+    ShowFloatBall = true, -- 右侧悬浮球
+    ShowOpenButton = true, -- WindUI 上的 BF 开面板钮
     TeamCheck = true,
     SafeZoneCheck = true, -- 安全区不锁
     ExcludePVP = true, -- PvP关闭不锁
@@ -129,8 +132,17 @@ end
 local Settings = {
     Enabled = _G.Enabled ~= false,
     SelectedPlayer = tostring(_G.SelectedPlayer or ""),
+    SelectedPlayers = (type(_G.SelectedPlayers) == "table" and _G.SelectedPlayers) or {},
     UIKey = tostring(_G.UIKey or "G"),
 }
+-- 旧单选 → 多选表
+if type(Settings.SelectedPlayers) ~= "table" then Settings.SelectedPlayers = {} end
+if #Settings.SelectedPlayers == 0 and Settings.SelectedPlayer ~= "" and Settings.SelectedPlayer ~= "(all)" then
+    Settings.SelectedPlayers = { Settings.SelectedPlayer }
+end
+_G.SelectedPlayers = Settings.SelectedPlayers
+_G.ShowFloatBall = _G.ShowFloatBall ~= false
+_G.ShowOpenButton = _G.ShowOpenButton ~= false
 _G.UIKey = Settings.UIKey
 
 local function SaveConfig()
@@ -147,6 +159,9 @@ local function SaveConfig()
     end
     d.Settings.Enabled = Settings.Enabled
     d.Settings.SelectedPlayer = Settings.SelectedPlayer
+    d.Settings.SelectedPlayers = Settings.SelectedPlayers
+    d.Settings.ShowFloatBall = _G.ShowFloatBall ~= false
+    d.Settings.ShowOpenButton = _G.ShowOpenButton ~= false
     d.Settings.UIKey = Settings.UIKey
     return pcall(function()
         writefile(CONFIG_FILE, HttpService:JSONEncode(d))
@@ -175,6 +190,14 @@ if _G.AllowMarineVsMarine == nil then _G.AllowMarineVsMarine = false end
         end
         Settings.Enabled = d.Settings.Enabled ~= false
         Settings.SelectedPlayer = tostring(d.Settings.SelectedPlayer or "")
+        if type(d.Settings.SelectedPlayers) == "table" then
+            Settings.SelectedPlayers = DeepCopy(d.Settings.SelectedPlayers)
+        elseif Settings.SelectedPlayer ~= "" and Settings.SelectedPlayer ~= "(all)" then
+            Settings.SelectedPlayers = { Settings.SelectedPlayer }
+        end
+        _G.SelectedPlayers = Settings.SelectedPlayers
+        if d.Settings.ShowFloatBall ~= nil then _G.ShowFloatBall = d.Settings.ShowFloatBall == true end
+        if d.Settings.ShowOpenButton ~= nil then _G.ShowOpenButton = d.Settings.ShowOpenButton == true end
         if d.Settings.UIKey then Settings.UIKey = tostring(d.Settings.UIKey); _G.UIKey = Settings.UIKey end
     end
     return true
@@ -449,6 +472,60 @@ local function GetPlayerList()
         list[#list + 1] = n
     end
     return list
+end
+
+-- 指定玩家多选：空 / 含 (all) = 不限制
+local function NormalizeSelectedPlayers(v)
+    local out = {}
+    if type(v) == "string" then
+        if v ~= "" and v ~= "(all)" then out[1] = v end
+        return out
+    end
+    if type(v) ~= "table" then return out end
+    local seen = {}
+    for _, n in pairs(v) do
+        -- Multi dropdown 有时是 { name = true }
+        if type(n) == "boolean" then
+            -- key is name when pairs on map style — handled below
+        elseif type(n) == "string" and n ~= "" and n ~= "(all)" and not seen[n] then
+            seen[n] = true
+            out[#out + 1] = n
+        end
+    end
+    -- map style: { ["PlayerName"] = true }
+    for k, n in pairs(v) do
+        if type(k) == "string" and k ~= "(all)" and n == true and not seen[k] then
+            seen[k] = true
+            out[#out + 1] = k
+        end
+    end
+    return out
+end
+
+local function GetSelectedPlayerSet()
+    local list = Settings.SelectedPlayers
+    if type(list) ~= "table" or #list == 0 then
+        -- 兼容旧单选字段
+        local one = tostring(Settings.SelectedPlayer or "")
+        if one ~= "" and one ~= "(all)" then
+            return { [one] = true }, { one }
+        end
+        return nil, nil -- nil = 不限制
+    end
+    local set = {}
+    for _, n in ipairs(list) do
+        if type(n) == "string" and n ~= "" and n ~= "(all)" then
+            set[n] = true
+        end
+    end
+    if next(set) == nil then return nil, nil end
+    return set, list
+end
+
+local function IsNameSelected(name)
+    local set = GetSelectedPlayerSet()
+    if not set then return true end -- 无指定 = 全员可锁
+    return set[name] == true
 end
 
 local stickyPart, stickyPlr, stickyUntil = nil, nil, 0
@@ -791,20 +868,32 @@ GetTarget = function(opts)
         return true
     end
 
-    -- 指定玩家：距离内始终可锁（FOV 仍可选）
-    local sel = tostring(Settings.SelectedPlayer or "")
-    if sel ~= "" and sel ~= "(all)" then
-        local targetPlayer = Players:FindFirstChild(sel)
-        if targetPlayer and targetPlayer ~= LocalPlayer then
-            local char = targetPlayer.Character
-            if char and IsAlive(char) then
-                local part = resolveAimPart(char)
-                if part and accept(targetPlayer, part) then
-                    stickyPart, stickyPlr, stickyUntil = part, targetPlayer, now + STICKY_TIME
-                    currentTargetPlr = targetPlayer
-                    return part
+    -- 指定玩家（多选）：只在列表里找；列表空 = 全员
+    local selSet = GetSelectedPlayerSet()
+    if selSet then
+        local best, bestDist = nil, nil
+        local myHRP = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+        for name in pairs(selSet) do
+            local targetPlayer = Players:FindFirstChild(name)
+            if targetPlayer and targetPlayer ~= LocalPlayer then
+                local char = targetPlayer.Character
+                if char and IsAlive(char) then
+                    local part = resolveAimPart(char)
+                    if part and accept(targetPlayer, part) then
+                        local d = 0
+                        if myHRP then d = (part.Position - myHRP.Position).Magnitude end
+                        if not best or d < bestDist then
+                            best, bestDist = part, d
+                            stickyPlr = targetPlayer
+                        end
+                    end
                 end
             end
+        end
+        if best then
+            stickyPart, stickyUntil = best, now + STICKY_TIME
+            currentTargetPlr = stickyPlr
+            return best
         end
         stickyPart, stickyPlr = nil, nil
         currentTargetPlr = nil
@@ -2660,6 +2749,231 @@ local function loadWindUI()
     return nil
 end
 
+
+local function destroyFloatBall()
+    pcall(function()
+        if floatGui then
+            floatGui:Destroy()
+        end
+    end)
+    -- 扫残留同名
+    pcall(function()
+        local parents = {}
+        if typeof(gethui) == "function" then parents[#parents + 1] = gethui() end
+        parents[#parents + 1] = CoreGui
+        pcall(function()
+            if LocalPlayer then parents[#parents + 1] = LocalPlayer:FindFirstChild("PlayerGui") end
+        end)
+        for _, p in ipairs(parents) do
+            if p then
+                local old = p:FindFirstChild("BF_SilentAim_Float")
+                if old then old:Destroy() end
+            end
+        end
+    end)
+    floatGui, floatBtn = nil, nil
+end
+
+local function ensureFloatBall()
+    if _G.ShowFloatBall == false then
+        destroyFloatBall()
+        return
+    end
+    if floatGui and floatGui.Parent and floatBtn and floatBtn.Parent then
+        pcall(function()
+            floatGui.Enabled = true
+            floatBtn.Visible = true
+        end)
+        return
+    end
+    pcall(function()
+        if floatGui then floatGui:Destroy() end
+        floatGui = Instance.new("ScreenGui")
+        floatGui.Name = "BF_SilentAim_Float"
+        floatGui.ResetOnSpawn = false
+        floatGui.DisplayOrder = 99998
+        floatGui.IgnoreGuiInset = true
+        floatGui.Enabled = true
+        local parentOk = pcall(function()
+            floatGui.Parent = (typeof(gethui) == "function" and gethui()) or CoreGui
+        end)
+        if not floatGui.Parent then
+            floatGui.Parent = LocalPlayer:WaitForChild("PlayerGui")
+        end
+        floatBtn = Instance.new("TextButton")
+        floatBtn.Name = "Ball"
+        floatBtn.Size = UDim2.fromOffset(52, 52)
+        floatBtn.Position = UDim2.new(1, -70, 0.45, 0)
+        floatBtn.BackgroundColor3 = Color3.fromRGB(255, 45, 70)
+        floatBtn.Text = "月"
+        floatBtn.Font = Enum.Font.GothamBold
+        floatBtn.TextSize = 20
+        floatBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+        floatBtn.AutoButtonColor = true
+        floatBtn.Visible = true
+        floatBtn.Parent = floatGui
+        Instance.new("UICorner", floatBtn).CornerRadius = UDim.new(1, 0)
+        local stroke = Instance.new("UIStroke")
+        stroke.Color = Color3.fromRGB(255, 180, 190)
+        stroke.Thickness = 1.5
+        stroke.Parent = floatBtn
+        floatBtn.Active = true
+        floatBtn.Selectable = true
+        floatBtn.ZIndex = 50
+        local function doTogglePanel()
+            if _G.ShowFloatBall == false then return end
+            local tfn = rawget(_G, "BFSA_ToggleUI")
+            if type(tfn) ~= "function" and type(toggleUI) == "function" then
+                tfn = toggleUI
+            end
+            if type(tfn) == "function" then
+                pcall(tfn)
+                return
+            end
+            pcall(function()
+                if not Window then return end
+                if uiVisible then
+                    if Window.Close then Window:Close() elseif Window.SetVisible then Window:SetVisible(false) end
+                    uiVisible = false
+                else
+                    if Window.Open then Window:Open() elseif Window.SetVisible then Window:SetVisible(true) end
+                    uiVisible = true
+                end
+                local s = rawget(_G, "BFSA_SyncFloatBall") or syncFloatBall
+                if type(s) == "function" then s() end
+            end)
+        end
+        floatBtn.MouseButton1Click:Connect(doTogglePanel)
+        pcall(function()
+            if floatBtn.Activated then
+                floatBtn.Activated:Connect(doTogglePanel)
+            end
+        end)
+        local dragging, start, startPos
+        floatBtn.InputBegan:Connect(function(input)
+            if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+                dragging = true
+                start = input.Position
+                startPos = floatBtn.Position
+            end
+        end)
+        addConn(UIS.InputChanged:Connect(function(input)
+            if not dragging or not start or not startPos then return end
+            if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
+                local d = input.Position - start
+                if d.Magnitude > 6 then
+                    floatBtn.Position = UDim2.new(
+                        startPos.X.Scale, startPos.X.Offset + d.X,
+                        startPos.Y.Scale, startPos.Y.Offset + d.Y
+                    )
+                end
+            end
+        end))
+        addConn(UIS.InputEnded:Connect(function(input)
+            if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+                dragging = false
+            end
+        end))
+        pcall(function()
+            if type(syncFloatBall) == "function" then syncFloatBall() end
+        end)
+    end)
+end
+
+local function ApplyFloatBallVisibility()
+    if _G.ShowFloatBall == false then
+        destroyFloatBall()
+    else
+        ensureFloatBall()
+        pcall(function()
+            if type(syncFloatBall) == "function" then syncFloatBall() end
+        end)
+    end
+end
+
+-- WindUI BF 开面板钮：EditOpenButton + 扫名字藏/显
+local function ApplyOpenButtonVisibility()
+    local on = _G.ShowOpenButton ~= false
+    -- WindUI 源码：OnlyMobile 默认 true → PC 永不显示开面板钮
+    -- OnlyMobile=false 会把 IsPC=false，才会 Visible(true)
+    -- Enabled=false 只把 IsOpenButtonEnabled 关掉，再开 true 不会自动改回，必须手写
+    pcall(function()
+        if not Window then return end
+        Window.IsOpenButtonEnabled = on
+        if Window.EditOpenButton then
+            Window:EditOpenButton({
+                Title = "BF",
+                Icon = "sword",
+                CornerRadius = UDim.new(1, 0),
+                StrokeThickness = 3,
+                Color = ColorSequence.new(
+                    Color3.fromHex("FF2D46"),
+                    Color3.fromHex("FF8A9A")
+                ),
+                OnlyMobile = false, -- 关键！PC 也要显示
+                Enabled = on,
+                Draggable = true,
+            })
+        end
+        -- Enabled=true 时 WindUI 不恢复 flag，强制写回
+        Window.IsOpenButtonEnabled = on
+        if Window.OpenButtonMain then
+            if type(Window.OpenButtonMain.Visible) == "function" then
+                Window.OpenButtonMain:Visible(on)
+            elseif Window.OpenButtonMain.Button then
+                pcall(function()
+                    local b = Window.OpenButtonMain.Button
+                    if b then
+                        b.Visible = on
+                        if b.Parent then b.Parent.Visible = on end
+                    end
+                end)
+            end
+        end
+    end)
+    -- 扫实例兜底（部分执行器 OpenButtonMain 结构不同）
+    pcall(function()
+        local function scan(root)
+            if not root then return end
+            for _, d in ipairs(root:GetDescendants()) do
+                local n = string.lower(tostring(d.Name or ""))
+                local txt = ""
+                pcall(function()
+                    if d:IsA("TextLabel") or d:IsA("TextButton") then
+                        txt = tostring(d.Text or "")
+                    end
+                end)
+                local hit = n:find("openbutton") or n == "openbutton" or n == "open_button"
+                    or (txt == "BF" and d:IsA("TextButton"))
+                if hit then
+                    local host = d
+                    if d:IsA("TextLabel") or d:IsA("TextButton") or d:IsA("ImageButton") then
+                        -- 往上找可 Visible 的容器
+                        local p = d
+                        for _ = 1, 4 do
+                            if p and p:IsA("GuiObject") then host = p end
+                            p = p and p.Parent
+                        end
+                    end
+                    pcall(function()
+                        if host:IsA("GuiObject") then host.Visible = on end
+                        if d:IsA("GuiObject") then d.Visible = on end
+                    end)
+                end
+            end
+        end
+        if typeof(gethui) == "function" then scan(gethui()) end
+        scan(CoreGui)
+        if LocalPlayer then scan(LocalPlayer:FindFirstChild("PlayerGui")) end
+    end)
+end
+
+_G.BFSA_ApplyFloatBallVisibility = ApplyFloatBallVisibility
+_G.BFSA_ApplyOpenButtonVisibility = ApplyOpenButtonVisibility
+_G.BFSA_EnsureFloatBall = ensureFloatBall
+_G.BFSA_DestroyFloatBall = destroyFloatBall
+
+
 local function buildUI()
     -- 已有活窗：只显示
     if isWindowAlive() then
@@ -2695,10 +3009,12 @@ local function buildUI()
             SideBarWidth = 200,
             OpenButton = {
                 Title = "BF",
+                Icon = "sword",
                 CornerRadius = UDim.new(1, 0),
                 StrokeThickness = 3,
-                Enabled = true,
-                OnlyMobile = false,
+                Color = ColorSequence.new(Color3.fromHex("FF2D46"), Color3.fromHex("FF8A9A")),
+                Enabled = true, -- 创建时先开着，再由 ApplyOpenButtonVisibility 按开关收
+                OnlyMobile = false, -- PC 必须 false，否则 WindUI 永不画开面板钮
                 Draggable = true,
                 OnlyIcon = false,
                 Color = ColorSequence.new(
@@ -2707,6 +3023,17 @@ local function buildUI()
                 ),
             },
         })
+
+        -- WindUI：创建后立刻按开关显示 BF 开面板钮（OnlyMobile=false + IsOpenButtonEnabled）
+        task.defer(function()
+            task.wait(0.15)
+            pcall(function()
+                local f = rawget(_G, "BFSA_ApplyOpenButtonVisibility")
+                if type(f) == "function" then f()
+                elseif type(ApplyOpenButtonVisibility) == "function" then ApplyOpenButtonVisibility()
+                end
+            end)
+        end)
         -- 禁用库自带 ToggleKey，避免与我们的 G 双触发
         pcall(function()
             if Window.SetToggleKey then Window:SetToggleKey(nil) end
@@ -3015,17 +3342,51 @@ local function buildUI()
                 Callback = function(v) _G.AimPart = tostring(v or "HumanoidRootPart") end,
             })
             local PlayerDropdown
-            PlayerDropdown = FOVSection:Dropdown({
-                Title = "选择瞄准玩家",
-                Values = (type(GetPlayerList) == "function" and GetPlayerList()) or { "(all)" },
-                Value = (tostring(Settings.SelectedPlayer or "") ~= "" and tostring(Settings.SelectedPlayer)) or "(all)",
-                Callback = function(v)
-                    if not v or v == "(all)" then
-                        Settings.SelectedPlayer = ""
-                    else
-                        Settings.SelectedPlayer = tostring(v)
+            local function applySelectedPlayers(v)
+                local list = NormalizeSelectedPlayers(v)
+                -- 若勾了 (all) 或空 → 清空限制
+                if type(v) == "table" then
+                    for _, n in pairs(v) do
+                        if n == "(all)" or n == true and false then end
                     end
-                    _G.SelectedPlayer = Settings.SelectedPlayer
+                    if v["(all)"] == true then list = {} end
+                    for _, n in ipairs(type(v) == "table" and v or {}) do
+                        if n == "(all)" then list = {} break end
+                    end
+                elseif v == "(all)" then
+                    list = {}
+                end
+                Settings.SelectedPlayers = list
+                Settings.SelectedPlayer = list[1] or ""
+                _G.SelectedPlayers = list
+                _G.SelectedPlayer = Settings.SelectedPlayer
+            end
+            PlayerDropdown = FOVSection:Dropdown({
+                Title = "选择瞄准玩家（可多选）",
+                Values = (type(GetPlayerList) == "function" and GetPlayerList()) or { "(all)" },
+                Value = (#(Settings.SelectedPlayers or {}) > 0 and Settings.SelectedPlayers)
+                    or ((tostring(Settings.SelectedPlayer or "") ~= "" and { tostring(Settings.SelectedPlayer) }) or { "(all)" }),
+                Multi = true,
+                AllowNull = true,
+                Callback = function(v)
+                    applySelectedPlayers(v)
+                end,
+            })
+            FOVSection:Button({
+                Title = "清空指定玩家",
+                Callback = function()
+                    Settings.SelectedPlayers = {}
+                    Settings.SelectedPlayer = ""
+                    _G.SelectedPlayers = {}
+                    _G.SelectedPlayer = ""
+                    pcall(function()
+                        if PlayerDropdown and PlayerDropdown.Refresh then
+                            PlayerDropdown:Refresh(GetPlayerList(), true)
+                        end
+                    end)
+                    if WindUI and WindUI.Notify then
+                        WindUI:Notify({ Title = "指定玩家", Content = "已清空 · 锁定全员", Duration = 1.5 })
+                    end
                 end,
             })
             FOVSection:Button({
@@ -3147,6 +3508,26 @@ local function buildUI()
             Callback = function(v) _G.ESP_MaxPlayers = tonumber(v) or 100 end,
         })
 
+        KeysTab:Toggle({
+            Title = "显示悬浮球",
+            Desc = "右侧「月」球 · 点一下开关面板",
+            Value = _G.ShowFloatBall ~= false,
+            Callback = function(v)
+                _G.ShowFloatBall = v == true
+                pcall(ApplyFloatBallVisibility)
+                SaveConfig()
+            end,
+        })
+        KeysTab:Toggle({
+            Title = "显示 BF 开面板钮",
+            Desc = "WindUI 自带的 BF 按钮（OpenButton）",
+            Value = _G.ShowOpenButton ~= false,
+            Callback = function(v)
+                _G.ShowOpenButton = v == true
+                pcall(ApplyOpenButtonVisibility)
+                SaveConfig()
+            end,
+        })
         uiKeyLabel = KeysTab:Paragraph({
             Title = "面板键",
             Desc = "当前面板键: " .. tostring(Settings.UIKey or "G") .. " · 点绑定后按下新键",
@@ -3188,6 +3569,8 @@ local function buildUI()
 
         uiBuilt = true
         uiVisible = true
+        pcall(ApplyOpenButtonVisibility)
+        pcall(ApplyFloatBallVisibility)
         setWindowVisible(true)
         _G.__BFSA_Window = Window
         task.defer(function()
@@ -3321,6 +3704,8 @@ local function syncFloatBall()
         end
     end)
 end
+_G.BFSA_SyncFloatBall = syncFloatBall
+
 
 local function toggleUI()
     local now = tick()
@@ -3369,6 +3754,7 @@ local function toggleUI()
     syncFloatBall()
     pcall(function() if type(syncAuxUI) == "function" then syncAuxUI() end end)
 end
+_G.BFSA_ToggleUI = toggleUI
 
 -- 头像跟随 UI 移动
 if not _G.__BFSA_AvatarStick then
@@ -3416,76 +3802,26 @@ end
 
 -- ===== 悬浮球（点一下 = 开关面板）=====
 local floatGui, floatBtn
-local function ensureFloatBall()
-    if floatGui and floatGui.Parent then return end
-    pcall(function()
-        floatGui = Instance.new("ScreenGui")
-        floatGui.Name = "BF_SilentAim_Float"
-        floatGui.ResetOnSpawn = false
-        floatGui.DisplayOrder = 99998
-        floatGui.IgnoreGuiInset = true
-        local parentOk = pcall(function()
-            floatGui.Parent = (typeof(gethui) == "function" and gethui()) or CoreGui
-        end)
-        if not floatGui.Parent then
-            floatGui.Parent = LocalPlayer:WaitForChild("PlayerGui")
-        end
-        floatBtn = Instance.new("TextButton")
-        floatBtn.Name = "Ball"
-        floatBtn.Size = UDim2.fromOffset(52, 52)
-        floatBtn.Position = UDim2.new(1, -70, 0.45, 0)
-        floatBtn.BackgroundColor3 = Color3.fromRGB(255, 45, 70)
-        floatBtn.Text = "月"
-        floatBtn.Font = Enum.Font.GothamBold
-        floatBtn.TextSize = 20
-        floatBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
-        floatBtn.AutoButtonColor = true
-        floatBtn.Parent = floatGui
-        Instance.new("UICorner", floatBtn).CornerRadius = UDim.new(1, 0)
-        local stroke = Instance.new("UIStroke")
-        stroke.Color = Color3.fromRGB(255, 180, 190)
-        stroke.Thickness = 1.5
-        stroke.Parent = floatBtn
-        -- 点击 = 开关 UI（官方 Open/Close/Toggle）
-        floatBtn.MouseButton1Click:Connect(function()
-            if type(toggleUI) == "function" then
-                toggleUI()
-            end
-        end)
-        -- 拖动：按住移动
-        local dragging, start, startPos
-        floatBtn.InputBegan:Connect(function(input)
-            if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
-                dragging = true
-                start = input.Position
-                startPos = floatBtn.Position
-            end
-        end)
-        addConn(UIS.InputChanged:Connect(function(input)
-            if not dragging or not start then return end
-            if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
-                local d = input.Position - start
-                if d.Magnitude > 10 then
-                    floatBtn.Position = UDim2.new(
-                        startPos.X.Scale, startPos.X.Offset + d.X,
-                        startPos.Y.Scale, startPos.Y.Offset + d.Y
-                    )
-                end
-            end
-        end))
-        addConn(UIS.InputEnded:Connect(function(input)
-            if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
-                dragging = false
-            end
-        end))
-        pcall(syncFloatBall)
-    end)
+
+_G.BFSA_ApplyFloatBallVisibility = ApplyFloatBallVisibility
+_G.BFSA_ApplyOpenButtonVisibility = ApplyOpenButtonVisibility
+_G.BFSA_EnsureFloatBall = ensureFloatBall
+_G.BFSA_DestroyFloatBall = destroyFloatBall
+_G.BFSA_ToggleUI = toggleUI
+
+if _G.ShowFloatBall ~= false then
+    ensureFloatBall()
+else
+    destroyFloatBall()
 end
-ensureFloatBall()
+pcall(function()
+    local f = rawget(_G, "BFSA_ApplyOpenButtonVisibility")
+    if type(f) == "function" then f() end
+end)
 -- 状态同步：月=可开面板，关=点一下收起
 task.defer(function()
     task.wait(0.5)
-    pcall(syncFloatBall)
+    if _G.ShowFloatBall ~= false then pcall(syncFloatBall) end
 end)
 
 -- ===== 头像：使用 WindUI User 栏，不再自建 ScreenGui =====
