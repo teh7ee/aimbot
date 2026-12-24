@@ -741,6 +741,31 @@ addConn(UIS.InputBegan:Connect(function(input)
         end)
     end
 end))
+-- 技能/M1 松键：短窗保留 SkillEnabled（BF 常松键后才读 Mouse.Hit / FireServer）
+addConn(UIS.InputEnded:Connect(function(input)
+    if not running then return end
+    local key = nil
+    if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+        key = "M1"
+    elseif input.KeyCode == Enum.KeyCode.Z then key = "Z"
+    elseif input.KeyCode == Enum.KeyCode.X then key = "X"
+    elseif input.KeyCode == Enum.KeyCode.C then key = "C"
+    elseif input.KeyCode == Enum.KeyCode.V then key = "V"
+    elseif input.KeyCode == Enum.KeyCode.F then key = "F"
+    elseif input.KeyCode == Enum.KeyCode.R then key = "R"
+    end
+    if not key then return end
+    local hold = (key == "R") and 0.22 or 0.14
+    if key == "M1" then hold = 0.08 end
+    task.delay(hold, function()
+        -- 若已按下新键则不关
+        if LastSkillPressed == key then
+            SkillEnabled = false
+        end
+    end)
+end))
+
+
 
 -- 松技能键：立刻停朝向，防止放完还在转
 addConn(UIS.InputEnded:Connect(function(input)
@@ -1258,8 +1283,9 @@ end))
 
 
 local function getAimPos()
-    -- 自瞄：总开关 + 有目标。技能页勾选仅在“刚按下该键”时过滤
+    -- 自瞄：总开关 + 技能窗口(SkillEnabled) + 有目标。无窗口不改 Hit，保证能放技能
     if not Settings.Enabled then return nil end
+    if not SkillEnabled then return nil end
     local part = currentSilentAimTarget
     if (not part or not part.Parent) and stickyPart and stickyPart.Parent and tick() < (stickyUntil or 0) then
         part = stickyPart
@@ -1294,12 +1320,15 @@ local function getAimPos()
     pcall(function()
         vel = part.AssemblyLinearVelocity or part.Velocity or Vector3.zero
     end)
-    local baseLead = 0.10
+    local baseLead = 0.11
     if isGuitar or key == "Z" or key == "X" then
-        baseLead = 0.14
+        baseLead = 0.15
+    end
+    if weaponType == "Demon Fruit" then
+        baseLead = 0.13
     end
     if weaponType == "Gun" then
-        baseLead = 0.16
+        baseLead = 0.17
     end
     local lead = math.clamp((tonumber(_G.Prediction) or 0) + baseLead, 0, 0.55)
     local hvel = Vector3.new(vel.X, 0, vel.Z)
@@ -1318,68 +1347,106 @@ end
 -- ===== 自瞄核心（无白名单版三件套）=====
 -- namecall / RemoteAim 已移除（仅 Mouse + MouseModule）
 
--- 2) MouseModule
+-- 2) MouseModule（BF 更新后禁止掏空 Hit/Target；仅技能窗口改准星）
 pcall(function()
     local MouseModuleInstance = ReplicatedStorage:FindFirstChild("Mouse")
     local MouseModule = nil
     if MouseModuleInstance then
-        pcall(function() MouseModule = require(MouseModuleInstance) end)
+        pcall(function()
+            if MouseModuleInstance:IsA("ModuleScript") then
+                MouseModule = require(MouseModuleInstance)
+            end
+        end)
     end
-    if MouseModule and typeof(MouseModule) == "table" then
-        local realStore = { Hit = rawget(MouseModule, "Hit"), Target = rawget(MouseModule, "Target") }
-        local mmt = getrawmetatable(MouseModule)
-        if mmt then setreadonly(mmt, false) else mmt = {}; setmetatable(MouseModule, mmt) end
-        rawset(MouseModule, "Hit", nil)
-        rawset(MouseModule, "Target", nil)
-        mmt.__index = function(self, key)
-            if key == "Hit" then
-                local pos = getAimPos()
-                if pos then return CFrame.new(pos) end
-                return realStore.Hit
-            elseif key == "Target" then
-                if Settings.Enabled and currentSilentAimTarget then
-                    return currentSilentAimTarget
+    if not (MouseModule and typeof(MouseModule) == "table") then return end
+    local mmt = getrawmetatable(MouseModule)
+    local oldIndexMM = mmt and rawget(mmt, "__index")
+    if mmt then
+        pcall(function() setreadonly(mmt, false) end)
+    else
+        mmt = {}
+        setmetatable(MouseModule, mmt)
+    end
+    mmt.__index = function(self, key)
+        if key ~= "Hit" and key ~= "Target" then
+            local v = rawget(self, key)
+            if v ~= nil then return v end
+            if type(oldIndexMM) == "function" then
+                local ok, r = pcall(oldIndexMM, self, key)
+                if ok then return r end
+            elseif type(oldIndexMM) == "table" then
+                return oldIndexMM[key]
+            end
+            return nil
+        end
+        local function native()
+            local v = rawget(self, key)
+            if v ~= nil then return v end
+            if type(oldIndexMM) == "function" then
+                local ok, r = pcall(oldIndexMM, self, key)
+                if ok and r ~= nil then return r end
+            end
+            local okm, m = pcall(function() return LocalPlayer and LocalPlayer:GetMouse() end)
+            if okm and m then
+                if key == "Hit" then
+                    local okh, h = pcall(function() return m.Hit end)
+                    if okh and h ~= nil then return h end
+                else
+                    local okt, t = pcall(function() return m.Target end)
+                    if okt then return t end
                 end
-                return realStore.Target
             end
+            return v
         end
-        mmt.__newindex = function(self, key, value)
-            if key == "Hit" or key == "Target" then
-                realStore[key] = value
-            else
-                rawset(self, key, value)
-            end
+        if not (Settings.Enabled and SkillEnabled) then
+            return native()
         end
-        setreadonly(mmt, true)
-        print("[SilentAim] MouseModule OK")
+        local pos = getAimPos()
+        if typeof(pos) ~= "Vector3" then return native() end
+        if key == "Hit" then return CFrame.new(pos) end
+        return currentSilentAimTarget or stickyPart
     end
+    mmt.__newindex = function(self, key, value)
+        rawset(self, key, value)
+    end
+    pcall(function() setreadonly(mmt, true) end)
+    print("[SilentAim] MouseModule OK · 安全透传 · 仅技能窗改 Hit")
 end)
 
--- 3) mouse __index（self == mouse）— 用当前 GetMouse()，重生后目标仍走 currentSilentAimTarget
+-- 3) mouse __index：硬门 SkillEnabled，避免 FOV 内常驻改 Hit 导致技能全废
 local mouseHookInstalled = false
 local function InstallMouseIndexHook()
     if not (hookmetamethod and newcclosure and checkcaller) then return end
-    if mouseHookInstalled then return end -- game 级 hook 一次即可，self 用 GetMouse() 动态比
+    if mouseHookInstalled then return end
     mouseHookInstalled = true
     local oldIndex
     oldIndex = hookmetamethod(game, "__index", newcclosure(function(self, key)
         if not running then return oldIndex(self, key) end
-        local mouse = LocalPlayer:GetMouse()
-        if Settings.Enabled and currentSilentAimTarget and not checkcaller() and self == mouse then
-            local pos = getAimPos()
-            if typeof(pos) == "Vector3" then
-                local cp = Workspace.CurrentCamera.CFrame.Position
-                if key == "Hit" then return CFrame.new(pos)
-                elseif key == "Target" then return currentSilentAimTarget
-                elseif key == "UnitRay" then return Ray.new(cp, (pos - cp).Unit)
-                elseif key == "Origin" then return cp
-                elseif key == "Direction" then return (pos - cp).Unit
-                end
-            end
+        if checkcaller and checkcaller() then return oldIndex(self, key) end
+        local mouse = nil
+        pcall(function() mouse = LocalPlayer:GetMouse() end)
+        if not mouse or self ~= mouse then return oldIndex(self, key) end
+        if key ~= "Hit" and key ~= "Target" and key ~= "UnitRay" and key ~= "Origin" and key ~= "Direction" then
+            return oldIndex(self, key)
+        end
+        if not (Settings.Enabled and SkillEnabled) then
+            return oldIndex(self, key)
+        end
+        local pos = getAimPos()
+        if typeof(pos) ~= "Vector3" then
+            return oldIndex(self, key)
+        end
+        local part = currentSilentAimTarget or stickyPart
+        local cp = Workspace.CurrentCamera.CFrame.Position
+        if key == "Hit" then return CFrame.new(pos)
+        elseif key == "Target" then return part
+        elseif key == "UnitRay" then return Ray.new(cp, (pos - cp).Unit)
+        elseif key == "Origin" then return cp
+        elseif key == "Direction" then return (pos - cp).Unit
         end
         return oldIndex(self, key)
     end))
-    print("[SilentAim] mouse __index OK")
+    print("[SilentAim] mouse __index OK · SkillEnabled 门控")
 end
 pcall(InstallMouseIndexHook)
 
@@ -3910,3 +3977,4 @@ task.spawn(function()
 end)
 
 print("[BF SilentAim] ready · 默认面板键 G · 队友过滤=BF规则 · F12 清理")
+print("[BF SilentAim] FIX: Mouse 不掏空 · 仅 SkillEnabled 改准星 · 松键短窗 · 落点预判保留")
