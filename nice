@@ -33,6 +33,7 @@ local currentSilentAimTarget
 local currentTargetPlr
 local LastSkillPressed = "M1"
 local SkillEnabled = false
+local SkillHoldUntil = 0  -- tick 截止：松键后仍保持窗口，避免技能/R 不瞄
 local WindUI, Window
 local uiBuilt, uiVisible = false, false
 
@@ -661,7 +662,31 @@ end
 
 
 local function IsCurrentSkillEnabled()
-    return SkillEnabled == true
+    if SkillEnabled then return true end
+    if tick() < (SkillHoldUntil or 0) then return true end
+    return false
+end
+
+local function ArmSkillWindow(sec, key)
+    SkillEnabled = true
+    if key then LastSkillPressed = key end
+    SkillHoldUntil = tick() + math.clamp(tonumber(sec) or 0.35, 0.08, 1.2)
+end
+
+local function RefreshAimTarget(opts)
+    local part = nil
+    pcall(function()
+        part = GetTarget(opts)
+    end)
+    if part and part.Parent then
+        currentSilentAimTarget = part
+        return part
+    end
+    if stickyPart and stickyPart.Parent and tick() < (stickyUntil or 0) then
+        currentSilentAimTarget = stickyPart
+        return stickyPart
+    end
+    return currentSilentAimTarget
 end
 
 -- 技能键 → 是否自瞄
@@ -692,33 +717,57 @@ addConn(UIS.InputBegan:Connect(function(input)
         keyMap = _G.BF_Aimbot_GunKeys
     end
     if key == "M1" then
-        SkillEnabled = (_G.M1Aim ~= false)
+        if _G.M1Aim ~= false then
+            ArmSkillWindow(0.25, "M1")
+            RefreshAimTarget()
+        else
+            SkillEnabled = false
+        end
     elseif key == "R" then
-        -- 瞬步自瞄：只锁玩家（不锁地面）；距离不够不粘目标
-        SkillEnabled = (_G.SoruAim == true)
-        if SkillEnabled and Settings.Enabled then
-            stickyPart, stickyPlr, stickyUntil = nil, nil, 0
-            local part = GetTarget({ soru = true })
+        -- 瞬步：不要因距离清目标（<8 也会瞬）；失败时保留上一锁
+        if _G.SoruAim == true then
+            ArmSkillWindow(0.55, "R")
+            local part = RefreshAimTarget({ soru = true })
             local myRoot = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
             if part and part.Parent and myRoot then
                 local dist = (myRoot.Position - part.Position).Magnitude
-                -- 距离够 → 粘住目标（瞬到人身上方向）；瞄地/太远不粘
-                if dist >= 8 and dist <= 500 then
+                if dist <= 600 then
                     currentSilentAimTarget = part
                     stickyPart = part
                     stickyPlr = currentTargetPlr
-                    stickyUntil = tick() + 0.65
-                    DropTargetIfUnsafe()
-                else
-                    currentSilentAimTarget = nil
-                    currentTargetPlr = nil
+                    stickyUntil = tick() + 1.0
+                    pcall(DropTargetIfUnsafe)
                 end
+                -- dist 过大：仍保持 SkillEnabled，用当前准星，不强制 nil（避免 R 完全失效）
             end
+        else
+            SkillEnabled = false
         end
     elseif keyMap then
-        SkillEnabled = keyMap[key] == true
+        if keyMap[key] == true then
+            ArmSkillWindow(0.45, key)
+            RefreshAimTarget()
+        else
+            -- 未勾选该键：不自瞄，但绝不挡技能（SkillEnabled=false → Hit 原生）
+            SkillEnabled = false
+            SkillHoldUntil = 0
+        end
     else
-        SkillEnabled = false
+        -- 武器类型未知：仍尝试按果/拳表开窗，避免“有时技能不瞄”
+        local any = false
+        for _, map in ipairs({
+            _G.BF_Aimbot_MeleeKeys, _G.BF_Aimbot_FruitKeys,
+            _G.BF_Aimbot_SwordKeys, _G.BF_Aimbot_GunKeys,
+        }) do
+            if type(map) == "table" and map[key] == true then any = true break end
+        end
+        if any then
+            ArmSkillWindow(0.45, key)
+            RefreshAimTarget()
+        else
+            SkillEnabled = false
+            SkillHoldUntil = 0
+        end
     end
     -- 放技能时朝向当前/即将锁定的目标（保持一小段时间盖住前摇）
     if SkillEnabled and key ~= nil then
@@ -755,11 +804,12 @@ addConn(UIS.InputEnded:Connect(function(input)
     elseif input.KeyCode == Enum.KeyCode.R then key = "R"
     end
     if not key then return end
-    local hold = (key == "R") and 0.22 or 0.14
-    if key == "M1" then hold = 0.08 end
-    task.delay(hold, function()
-        -- 若已按下新键则不关
-        if LastSkillPressed == key then
+    -- 松键不立刻关：BF 常在松键后读 Hit；窗口由 SkillHoldUntil 管
+    local hold = (key == "R") and 0.50 or 0.38
+    if key == "M1" then hold = 0.16 end
+    SkillHoldUntil = math.max(SkillHoldUntil or 0, tick() + hold)
+    task.delay(hold + 0.02, function()
+        if LastSkillPressed == key and tick() >= (SkillHoldUntil or 0) then
             SkillEnabled = false
         end
     end)
@@ -839,8 +889,8 @@ GetTarget = function(opts)
     -- 瞬步 R：无视鼠标/FOV/屏幕，强制锁最近可打敌人
     local soruMode = opts.soru == true or ((_G.SoruAim == true) and (LastSkillPressed == "R"))
     if soruMode then
-        -- 参考脚本：最近敌人玩家、最大 500、无视 FOV/屏幕
-        maxDist = 500
+        -- 瞬步：最近敌人、放宽距离，无视 FOV（仍排除友方/关PvP）
+        maxDist = 600
     end
 
     local angleMode = tostring(_G.AimAngleMode or "360")
@@ -1038,10 +1088,20 @@ addConn(RunService.Heartbeat:Connect(function()
         end
         -- 瞬步按住后短时间仍按 soru 最近目标
         -- 按着 R / 刚按过 R：始终用瞬步参数（最近玩家 500 内，无视 FOV）
+        local rDown = false
+        pcall(function() rDown = UIS:IsKeyDown(Enum.KeyCode.R) end)
         local forceSoru = (_G.SoruAim == true) and (
-            LastSkillPressed == "R"
-            or (stickyUntil and tick() < stickyUntil)
+            rDown
+            or LastSkillPressed == "R" and IsCurrentSkillEnabled()
+            or (stickyUntil and tick() < stickyUntil and LastSkillPressed == "R")
         )
+        -- 技能窗口内持续刷新目标，减少“有时不瞄”
+        if IsCurrentSkillEnabled() and not forceSoru then
+            local tSkill = GetTarget(nil)
+            if tSkill and tSkill.Parent then
+                currentSilentAimTarget = tSkill
+            end
+        end
         local t = GetTarget(forceSoru and { soru = true } or nil)
         if t and t.Parent then
             currentSilentAimTarget = t
@@ -1283,12 +1343,20 @@ end))
 
 
 local function getAimPos()
-    -- 自瞄：总开关 + 技能窗口(SkillEnabled) + 有目标。无窗口不改 Hit，保证能放技能
+    -- 自瞄：总开关 + 技能时间窗 + 有目标
     if not Settings.Enabled then return nil end
-    if not SkillEnabled then return nil end
+    if not IsCurrentSkillEnabled() then return nil end
     local part = currentSilentAimTarget
     if (not part or not part.Parent) and stickyPart and stickyPart.Parent and tick() < (stickyUntil or 0) then
         part = stickyPart
+    end
+    -- 窗口内丢目标时再捞一次
+    if not part or not part.Parent then
+        pcall(function()
+            local opts = (LastSkillPressed == "R") and { soru = true } or nil
+            part = GetTarget(opts)
+            if part then currentSilentAimTarget = part end
+        end)
     end
     if not part or not part.Parent then return nil end
     local key = LastSkillPressed
@@ -1304,42 +1372,50 @@ local function getAimPos()
         end
         if keyMap and keyMap[key] == false then return nil end
     end
+
+    -- R 瞬步：锁 HRP 中心，少预判（过预判会瞬歪/像失效）
+    if key == "R" then
+        local char = part.Parent
+        local hrp = char and char:FindFirstChild("HumanoidRootPart")
+        if hrp then return hrp.Position end
+        return part.Position
+    end
+
     local pos = bodyAimPos(part) or part.Position
-    -- 吉他 / 刀类 Z：略抬高落点，减少脚下空
     local toolName = ""
     pcall(function()
         local tool = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Tool")
         if tool then toolName = string.lower(tostring(tool.Name or "")) end
     end)
-    local isGuitar = toolName:find("guitar", 1, true) or toolName:find("soul", 1, true)
+    local isGuitar = toolName:find("guitar", 1, true) ~= nil or toolName:find("soul guitar", 1, true) ~= nil
     if isGuitar or (weaponType == "Sword" and key == "Z") then
-        pos = pos + Vector3.new(0, 0.85, 0)
+        pos = pos + Vector3.new(0, 0.55, 0)
     end
-    -- 预判：基础 + 用户 Prediction；移动快时多补
+    -- 预判收敛：默认更稳，高速才加
     local vel = Vector3.zero
     pcall(function()
         vel = part.AssemblyLinearVelocity or part.Velocity or Vector3.zero
     end)
-    local baseLead = 0.11
-    if isGuitar or key == "Z" or key == "X" then
-        baseLead = 0.15
+    local userPred = tonumber(_G.Prediction) or 0
+    local baseLead = 0.06
+    if weaponType == "Gun" then baseLead = 0.12
+    elseif weaponType == "Demon Fruit" then baseLead = 0.08
+    elseif key == "Z" or key == "X" then baseLead = 0.09
     end
-    if weaponType == "Demon Fruit" then
-        baseLead = 0.13
-    end
-    if weaponType == "Gun" then
-        baseLead = 0.17
-    end
-    local lead = math.clamp((tonumber(_G.Prediction) or 0) + baseLead, 0, 0.55)
+    if isGuitar then baseLead = 0.10 end
+    local lead = math.clamp(userPred + baseLead, 0, 0.40)
     local hvel = Vector3.new(vel.X, 0, vel.Z)
     local spd = hvel.Magnitude
-    if spd > 1.5 then
-        -- 高速多补一点
-        local extra = math.clamp((spd - 20) / 120, 0, 0.12)
+    if spd > 8 then
+        local extra = math.clamp((spd - 16) / 140, 0, 0.10)
         pos = pos + hvel * (lead + extra)
+    elseif spd > 2 then
+        pos = pos + hvel * (lead * 0.65)
     end
-    if math.abs(vel.Y) > 6 then
-        pos = pos + Vector3.new(0, vel.Y * lead * 0.62, 0)
+    if vel.Y > 8 then
+        pos = pos + Vector3.new(0, vel.Y * lead * 0.35, 0)
+    elseif vel.Y < -12 then
+        pos = pos + Vector3.new(0, vel.Y * lead * 0.25, 0)
     end
     return pos
 end
@@ -1398,7 +1474,7 @@ pcall(function()
             end
             return v
         end
-        if not (Settings.Enabled and SkillEnabled) then
+        if not (Settings.Enabled and IsCurrentSkillEnabled()) then
             return native()
         end
         local pos = getAimPos()
@@ -1429,7 +1505,7 @@ local function InstallMouseIndexHook()
         if key ~= "Hit" and key ~= "Target" and key ~= "UnitRay" and key ~= "Origin" and key ~= "Direction" then
             return oldIndex(self, key)
         end
-        if not (Settings.Enabled and SkillEnabled) then
+        if not (Settings.Enabled and IsCurrentSkillEnabled()) then
             return oldIndex(self, key)
         end
         local pos = getAimPos()
@@ -3977,4 +4053,4 @@ task.spawn(function()
 end)
 
 print("[BF SilentAim] ready · 默认面板键 G · 队友过滤=BF规则 · F12 清理")
-print("[BF SilentAim] FIX: Mouse 不掏空 · 仅 SkillEnabled 改准星 · 松键短窗 · 落点预判保留")
+print("[BF SilentAim] FIX2: 时间窗自瞄 · R不乱清目标 · 落点收敛 · 技能窗内持续刷新")
